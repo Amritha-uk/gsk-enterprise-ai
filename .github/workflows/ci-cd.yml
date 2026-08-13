@@ -86,7 +86,7 @@ jobs:
         run: |
           pip install -r requirements-dev.txt
           pytest tests --cov=. --cov-report=xml
-      - uses: codecov/codecov-action@v4
+      - uses: codecov/codecov-action@v7
         with:
           files: backend/coverage.xml,agents/coverage.xml,functions/coverage.xml
 
