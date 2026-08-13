@@ -104,7 +104,7 @@ jobs:
           pip install pip-audit
           pip-audit -r <(python -c "import tomllib,sys; d=tomllib.load(open('backend/pyproject.toml','rb')); print('\n'.join(d['project']['dependencies']))") || true
       - name: Trivy filesystem scan (secrets + known CVEs)
-        uses: aquasecurity/trivy-action@0.29.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
           scan-ref: .
