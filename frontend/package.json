@@ -1,0 +1,41 @@
+{
+  "name": "gsk-eaip-frontend",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "next lint",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "next": "15.5.21",
+    "react": "19.0.0",
+    "react-dom": "19.0.0",
+    "@azure/msal-browser": "3.28.0",
+    "@azure/msal-react": "2.2.0",
+    "@mui/material": "6.3.0",
+    "@mui/icons-material": "6.3.0",
+    "@mui/material-nextjs": "6.3.0",
+    "@emotion/react": "11.14.0",
+    "@emotion/cache": "11.14.0",
+    "@emotion/styled": "11.14.0",
+    "swr": "2.3.0"
+  },
+  "devDependencies": {
+    "typescript": "5.7.2",
+    "@types/node": "22.10.2",
+    "@types/react": "19.0.2",
+    "@types/react-dom": "19.0.2",
+    "eslint": "9.39.5",
+    "eslint-config-next": "15.5.21",
+    "vitest": "4.1.10"
+  },
+  "overrides": {
+    "@azure/msal-react": {
+      "react": "19.0.0"
+    }
+  }
+}

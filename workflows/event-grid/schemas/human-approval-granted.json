@@ -1,0 +1,13 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "GSK.EAIP.HumanApprovalGranted",
+  "description": "Published by backend/src/application/handlers/workflow_handlers.py::RecordHumanApprovalHandler.",
+  "type": "object",
+  "required": ["workflow_id", "reviewer_user_id", "occurred_at"],
+  "properties": {
+    "workflow_id": { "type": "string", "format": "uuid" },
+    "reviewer_user_id": { "type": "string" },
+    "occurred_at": { "type": "string", "format": "date-time" },
+    "correlation_id": { "type": ["string", "null"] }
+  }
+}

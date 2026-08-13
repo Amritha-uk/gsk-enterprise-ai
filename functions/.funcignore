@@ -1,0 +1,8 @@
+.git*
+.vscode
+__pycache__
+.pytest_cache
+tests
+local.settings.json
+.venv
+*.pyc

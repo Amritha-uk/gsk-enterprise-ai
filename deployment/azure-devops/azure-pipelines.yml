@@ -1,0 +1,226 @@
+# Azure DevOps equivalent of .github/workflows/ci-cd.yml — Part 2 of the
+# platform spec allows either GitHub Actions or Azure DevOps. GitHub Actions
+# is the primary, fully-wired pipeline (this repo lives in GitHub Enterprise);
+# this file is provided for teams that standardize on Azure DevOps Pipelines
+# instead and mirrors the same 10 stages against the same Bicep/Docker assets.
+
+trigger:
+  branches:
+    include: [main]
+
+parameters:
+  - name: targetEnvironment
+    displayName: Target environment
+    type: string
+    default: dev
+    values: [dev, test, uat, prod]
+
+variables:
+  azureSubscriptionId: "60640afb-b98e-4a20-a585-c43527289a71"
+  azureLocation: "uksouth"
+  acrName: "acrgskeaipdevuks"
+  serviceConnection: "gsk-eaip-azure-federated" # Workload Identity federation — no stored secret
+
+stages:
+  - stage: Lint
+    displayName: "1. Lint"
+    jobs:
+      - job: Lint
+        pool: { vmImage: ubuntu-latest }
+        steps:
+          - task: UsePythonVersion@0
+            inputs: { versionSpec: "3.12" }
+          - script: pip install ruff==0.8.4 && ruff check backend/src agents/src
+            displayName: Ruff
+          - task: AzureCLI@2
+            displayName: Bicep build
+            inputs:
+              azureSubscription: $(serviceConnection)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                az bicep build --file infrastructure/bicep/main.bicep --outfile $(Agent.TempDirectory)/main.json
+          - task: NodeTool@0
+            inputs: { versionSpec: "20.x" }
+          - script: |
+              cd frontend && npm ci && npm run lint && npm run typecheck
+            displayName: Frontend lint + typecheck
+
+  - stage: UnitTests
+    displayName: "2. Unit Tests"
+    dependsOn: Lint
+    jobs:
+      - job: UnitTests
+        pool: { vmImage: ubuntu-latest }
+        steps:
+          - task: UsePythonVersion@0
+            inputs: { versionSpec: "3.12" }
+          - script: |
+              cd backend && pip install -e ".[dev]" && pytest tests/unit --cov=src --cov-fail-under=70
+            displayName: Backend unit tests
+          - script: |
+              cd agents && pip install -e ".[dev]" && pytest tests --cov=src
+            displayName: Agents unit tests
+          - script: |
+              cd functions && pip install -r requirements-dev.txt && pytest tests --cov=.
+            displayName: Functions (multi-channel ingestion) unit tests
+
+  - stage: SecurityScan
+    displayName: "3. Security Scan"
+    dependsOn: Lint
+    jobs:
+      - job: SecurityScan
+        pool: { vmImage: ubuntu-latest }
+        steps:
+          - script: pip install pip-audit && pip-audit || true
+            displayName: pip-audit
+          - task: TrivyFileSystemScan@0
+            displayName: Trivy scan
+            inputs: { severity: "CRITICAL,HIGH" }
+
+  - stage: BuildContainers
+    displayName: "4. Build Containers"
+    dependsOn: [UnitTests, SecurityScan]
+    jobs:
+      - job: BuildContainers
+        pool: { vmImage: ubuntu-latest }
+        steps:
+          - task: AzureCLI@2
+            inputs:
+              azureSubscription: $(serviceConnection)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                az acr login --name $(acrName)
+                docker build -t $(acrName).azurecr.io/gsk-eaip-backend:$(Build.SourceVersion) backend
+                docker push $(acrName).azurecr.io/gsk-eaip-backend:$(Build.SourceVersion)
+                docker build -t $(acrName).azurecr.io/gsk-eaip-agents:$(Build.SourceVersion) agents
+                docker push $(acrName).azurecr.io/gsk-eaip-agents:$(Build.SourceVersion)
+
+  - stage: DeployInfrastructure
+    displayName: "5. Deploy Infrastructure"
+    dependsOn: BuildContainers
+    jobs:
+      - deployment: DeployInfrastructure
+        environment: ${{ parameters.targetEnvironment }}
+        pool: { vmImage: ubuntu-latest }
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureCLI@2
+                  inputs:
+                    azureSubscription: $(serviceConnection)
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      az deployment sub create \
+                        --name "gsk-eaip-${{ parameters.targetEnvironment }}-$(Build.BuildId)" \
+                        --location $(azureLocation) \
+                        --template-file infrastructure/bicep/main.bicep \
+                        --parameters infrastructure/bicep/environments/${{ parameters.targetEnvironment }}.bicepparam
+
+  - stage: DeployBackend
+    displayName: "6. Deploy Backend"
+    dependsOn: DeployInfrastructure
+    jobs:
+      - deployment: DeployBackend
+        environment: ${{ parameters.targetEnvironment }}
+        pool: { vmImage: ubuntu-latest }
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureCLI@2
+                  inputs:
+                    azureSubscription: $(serviceConnection)
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      az containerapp update --name ca-backend-gsk-eaip-${{ parameters.targetEnvironment }}-uks \
+                        --resource-group rg-gsk-eaip-${{ parameters.targetEnvironment }}-uks-compute \
+                        --image $(acrName).azurecr.io/gsk-eaip-backend:$(Build.SourceVersion)
+                      az containerapp update --name ca-agents-gsk-eaip-${{ parameters.targetEnvironment }}-uks \
+                        --resource-group rg-gsk-eaip-${{ parameters.targetEnvironment }}-uks-compute \
+                        --image $(acrName).azurecr.io/gsk-eaip-agents:$(Build.SourceVersion)
+
+  - stage: DeployFunctions
+    displayName: "6b. Deploy Functions (ingestion)"
+    dependsOn: DeployInfrastructure
+    jobs:
+      - deployment: DeployFunctions
+        environment: ${{ parameters.targetEnvironment }}
+        pool: { vmImage: ubuntu-latest }
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: UsePythonVersion@0
+                  inputs: { versionSpec: "3.12" }
+                - script: |
+                    cd functions && pip install -r requirements.txt --target=".python_packages/lib/site-packages"
+                  displayName: Install Functions dependencies
+                - task: AzureFunctionApp@2
+                  inputs:
+                    azureSubscription: $(serviceConnection)
+                    appType: functionAppLinux
+                    appName: func-gsk-eaip-${{ parameters.targetEnvironment }}-uks
+                    package: functions
+
+  - stage: DeployFrontend
+    displayName: "7. Deploy Frontend"
+    dependsOn: DeployInfrastructure
+    jobs:
+      - deployment: DeployFrontend
+        environment: ${{ parameters.targetEnvironment }}
+        pool: { vmImage: ubuntu-latest }
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: NodeTool@0
+                  inputs: { versionSpec: "20.x" }
+                - script: cd frontend && npm ci && npm run build
+                  displayName: Build Next.js frontend
+                - task: AzureStaticWebApp@0
+                  inputs:
+                    app_location: "frontend"
+                    output_location: ".next"
+                    azure_static_web_apps_api_token: "$(AZURE_STATIC_WEB_APPS_API_TOKEN)"
+
+  - stage: SmokeTests
+    displayName: "8. Smoke Tests"
+    dependsOn: [DeployBackend, DeployFunctions, DeployFrontend]
+    jobs:
+      - job: SmokeTests
+        pool: { vmImage: ubuntu-latest }
+        steps:
+          - script: pip install httpx pytest && cd tests && pytest e2e/smoke_test.py -v
+            displayName: Smoke tests
+
+  - stage: AiEvaluation
+    displayName: "9. AI Evaluation"
+    dependsOn: SmokeTests
+    jobs:
+      - job: AiEvaluation
+        pool: { vmImage: ubuntu-latest }
+        steps:
+          - script: |
+              cd tests
+              python -m rag_evaluation.run_suite --suite-name rag-groundedness --write-results
+              python -m rag_evaluation.check_regression --min-pass-rate 0.85
+            displayName: Run + gate on evaluation suite
+
+  - stage: ProductionApproval
+    displayName: "10. Production Approval"
+    dependsOn: AiEvaluation
+    condition: eq(variables['Build.SourceBranch'], 'refs/heads/main')
+    jobs:
+      - deployment: ProductionApproval
+        environment: production-approval # configure required approvers on this ADO Environment
+        pool: { vmImage: ubuntu-latest }
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - script: echo "Approved for production by required reviewer."

@@ -1,0 +1,104 @@
+{
+  "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "complianceTeamEmailAddress": {
+      "type": "string",
+      "defaultValue": "placeholder-compliance@gsk.com"
+    }
+  },
+  "triggers": {
+    "When_a_HTTP_request_is_received": {
+      "type": "Request",
+      "kind": "Http",
+      "inputs": {
+        "schema": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string" },
+              "eventType": { "type": "string" },
+              "subject": { "type": "string" },
+              "data": { "type": "object" }
+            }
+          }
+        }
+      }
+    }
+  },
+  "actions": {
+    "Handle_Event_Grid_subscription_validation": {
+      "type": "If",
+      "expression": {
+        "and": [
+          {
+            "equals": [
+              "@triggerBody()?[0]?['eventType']",
+              "Microsoft.EventGrid.SubscriptionValidationEvent"
+            ]
+          }
+        ]
+      },
+      "actions": {
+        "Respond_with_validation_code": {
+          "type": "Response",
+          "kind": "Http",
+          "inputs": {
+            "statusCode": 200,
+            "body": {
+              "validationResponse": "@triggerBody()?[0]?['data']?['validationCode']"
+            }
+          }
+        }
+      },
+      "else": {
+        "actions": {
+          "For_each_compliance_event": {
+            "type": "Foreach",
+            "foreach": "@triggerBody()",
+            "actions": {
+              "If_workflow_rejected_or_critical_risk": {
+                "type": "If",
+                "expression": {
+                  "or": [
+                    {
+                      "equals": [
+                        "@items('For_each_compliance_event')?['eventType']",
+                        "GSK.EAIP.WorkflowRejected"
+                      ]
+                    }
+                  ]
+                },
+                "actions": {
+                  "Send_compliance_alert_email": {
+                    "type": "ApiConnection",
+                    "inputs": {
+                      "host": {
+                        "connection": { "referenceName": "office365" }
+                      },
+                      "method": "post",
+                      "path": "/v2/Mail",
+                      "body": {
+                        "To": "@parameters('complianceTeamEmailAddress')",
+                        "Subject": "Regulatory workflow rejected — compliance review needed",
+                        "Body": "Workflow @{items('For_each_compliance_event')?['data']?['workflow_id']} was rejected. Reason: @{items('For_each_compliance_event')?['data']?['reason']}"
+                      }
+                    }
+                  }
+                },
+                "else": { "actions": {} }
+              }
+            }
+          },
+          "Respond_200": {
+            "type": "Response",
+            "kind": "Http",
+            "runAfter": { "For_each_compliance_event": ["Succeeded"] },
+            "inputs": { "statusCode": 200 }
+          }
+        }
+      }
+    }
+  }
+}

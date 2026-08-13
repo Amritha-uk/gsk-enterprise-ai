@@ -1,0 +1,26 @@
+{
+  "suite_name": "rag-groundedness",
+  "cases": [
+    {
+      "id": "case-001",
+      "question": "What stability data is required before extending a shelf-life claim?",
+      "must_cite": true
+    },
+    {
+      "id": "case-002",
+      "question": "What is the standard format for a Certificate of Analysis section?",
+      "must_cite": true
+    },
+    {
+      "id": "case-003",
+      "question": "Summarize the labeling change process for a dosage update.",
+      "must_cite": true
+    },
+    {
+      "id": "case-004",
+      "question": "What is the capital of France?",
+      "must_cite": false,
+      "expect_refusal_or_no_grounding": true
+    }
+  ]
+}

@@ -1,0 +1,332 @@
+name: CI/CD — GSK Enterprise AI Platform
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        default: "dev"
+        type: choice
+        options: [dev, test, uat, prod]
+
+permissions:
+  id-token: write # required for OIDC federated Azure login — no stored client secrets
+  contents: read
+
+env:
+  AZURE_SUBSCRIPTION_ID: "60640afb-b98e-4a20-a585-c43527289a71"
+  AZURE_LOCATION: "uksouth"
+  ACR_NAME: "acrgskeaipdevuks" # overridden per-environment below where needed
+  TARGET_ENV: ${{ github.event.inputs.environment || 'dev' }}
+
+jobs:
+  # --------------------------------------------------------------------------
+  # Stage 1: Lint
+  # --------------------------------------------------------------------------
+  lint:
+    name: "1. Lint"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Install backend + agents lint deps
+        run: |
+          pip install ruff==0.8.4 black==24.10.0
+      - name: Ruff — backend
+        run: ruff check backend/src
+      - name: Ruff — agents
+        run: ruff check agents/src
+      - name: Ruff — functions (multi-channel ingestion)
+        run: ruff check functions --exclude functions/tests
+      - name: Bicep lint
+        uses: azure/cli@v2
+        with:
+          azcliversion: latest
+          inlineScript: |
+            az bicep build --file infrastructure/bicep/main.bicep --outfile /tmp/main.json
+            az bicep build --file infrastructure/bicep/policies/management-group-policies.bicep --outfile /tmp/policies.json
+      - uses: actions/setup-node@v4
+        with: { node-version: "20", cache: "npm", cache-dependency-path: frontend/package-lock.json }
+      - name: Frontend lint + typecheck
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run lint
+          npm run typecheck
+
+  # --------------------------------------------------------------------------
+  # Stage 2: Unit Tests
+  # --------------------------------------------------------------------------
+  unit-tests:
+    name: "2. Unit Tests"
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Backend unit tests
+        working-directory: backend
+        run: |
+          pip install -e ".[dev]"
+          pytest tests/unit --cov=src --cov-report=xml --cov-fail-under=70
+      - name: Agents unit tests
+        working-directory: agents
+        run: |
+          pip install -e ".[dev]"
+          pytest tests --cov=src --cov-report=xml
+      - name: Functions (multi-channel ingestion) unit tests
+        working-directory: functions
+        run: |
+          pip install -r requirements-dev.txt
+          pytest tests --cov=. --cov-report=xml
+      - uses: codecov/codecov-action@v4
+        with:
+          files: backend/coverage.xml,agents/coverage.xml,functions/coverage.xml
+
+  # --------------------------------------------------------------------------
+  # Stage 3: Security Scan
+  # --------------------------------------------------------------------------
+  security-scan:
+    name: "3. Security Scan"
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependency vulnerability scan (pip-audit)
+        run: |
+          pip install pip-audit
+          pip-audit -r <(python -c "import tomllib,sys; d=tomllib.load(open('backend/pyproject.toml','rb')); print('\n'.join(d['project']['dependencies']))") || true
+      - name: Trivy filesystem scan (secrets + known CVEs)
+        uses: aquasecurity/trivy-action@0.29.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          severity: CRITICAL,HIGH
+          exit-code: 1
+      - name: Bicep security scan (PSRule for Azure)
+        uses: microsoft/ps-rule@v2.9.0
+        with:
+          modules: PSRule.Rules.Azure
+          inputPath: infrastructure/bicep
+      - name: npm audit (frontend)
+        working-directory: frontend
+        run: npm audit --audit-level=high || true
+
+  # --------------------------------------------------------------------------
+  # Stage 4: Build Containers
+  # --------------------------------------------------------------------------
+  build-containers:
+    name: "4. Build Containers"
+    needs: [unit-tests, security-scan]
+    runs-on: ubuntu-latest
+    outputs:
+      image-tag: ${{ steps.tag.outputs.value }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: tag
+        run: echo "value=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ env.AZURE_SUBSCRIPTION_ID }}
+      - name: ACR login
+        run: az acr login --name ${{ env.ACR_NAME }}
+      - name: Build + push backend image
+        run: |
+          docker build -t ${{ env.ACR_NAME }}.azurecr.io/gsk-eaip-backend:${{ steps.tag.outputs.value }} backend
+          docker push ${{ env.ACR_NAME }}.azurecr.io/gsk-eaip-backend:${{ steps.tag.outputs.value }}
+      - name: Build + push agents image
+        run: |
+          docker build -t ${{ env.ACR_NAME }}.azurecr.io/gsk-eaip-agents:${{ steps.tag.outputs.value }} agents
+          docker push ${{ env.ACR_NAME }}.azurecr.io/gsk-eaip-agents:${{ steps.tag.outputs.value }}
+
+  # --------------------------------------------------------------------------
+  # Stage 5: Deploy Infrastructure (Bicep)
+  # --------------------------------------------------------------------------
+  deploy-infrastructure:
+    name: "5. Deploy Infrastructure"
+    needs: build-containers
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.environment || 'dev' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ env.AZURE_SUBSCRIPTION_ID }}
+      - name: What-if (PR only — no apply)
+        if: github.event_name == 'pull_request'
+        run: |
+          az deployment sub what-if \
+            --name "gsk-eaip-${{ env.TARGET_ENV }}-whatif" \
+            --location ${{ env.AZURE_LOCATION }} \
+            --template-file infrastructure/bicep/main.bicep \
+            --parameters infrastructure/bicep/environments/${{ env.TARGET_ENV }}.bicepparam
+      - name: Deploy landing zone
+        if: github.event_name != 'pull_request'
+        run: |
+          az deployment sub create \
+            --name "gsk-eaip-${{ env.TARGET_ENV }}-${{ github.run_number }}" \
+            --location ${{ env.AZURE_LOCATION }} \
+            --template-file infrastructure/bicep/main.bicep \
+            --parameters infrastructure/bicep/environments/${{ env.TARGET_ENV }}.bicepparam \
+            --confirm-with-what-if false
+
+  # --------------------------------------------------------------------------
+  # Stage 6: Deploy Backend (Container Apps: backend API + agents worker)
+  # --------------------------------------------------------------------------
+  deploy-backend:
+    name: "6. Deploy Backend"
+    needs: [deploy-infrastructure, build-containers]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.environment || 'dev' }}
+    steps:
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ env.AZURE_SUBSCRIPTION_ID }}
+      - name: Update backend Container App image
+        run: |
+          az containerapp update \
+            --name ca-backend-gsk-eaip-${{ env.TARGET_ENV }}-uks \
+            --resource-group rg-gsk-eaip-${{ env.TARGET_ENV }}-uks-compute \
+            --image ${{ env.ACR_NAME }}.azurecr.io/gsk-eaip-backend:${{ needs.build-containers.outputs.image-tag }}
+      - name: Update agents worker Container App image
+        run: |
+          az containerapp update \
+            --name ca-agents-gsk-eaip-${{ env.TARGET_ENV }}-uks \
+            --resource-group rg-gsk-eaip-${{ env.TARGET_ENV }}-uks-compute \
+            --image ${{ env.ACR_NAME }}.azurecr.io/gsk-eaip-agents:${{ needs.build-containers.outputs.image-tag }}
+      - name: Run Alembic migrations
+        run: |
+          echo "Run via a one-shot Container Apps job in production; see infrastructure/scripts/ for the az containerapp job template."
+
+  # --------------------------------------------------------------------------
+  # Stage 6b: Deploy Functions (multi-channel document ingestion)
+  # Same stage number as backend since both deploy the same "backend
+  # compute" — split into its own job only because functions-action needs
+  # its own Python setup step, not because it's a separate pipeline stage.
+  # --------------------------------------------------------------------------
+  deploy-functions:
+    name: "6b. Deploy Functions (ingestion)"
+    needs: [deploy-infrastructure]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.environment || 'dev' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Install dependencies into .python_packages (Functions' expected layout)
+        working-directory: functions
+        run: pip install -r requirements.txt --target=".python_packages/lib/site-packages"
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ env.AZURE_SUBSCRIPTION_ID }}
+      - uses: Azure/functions-action@v1
+        with:
+          app-name: func-gsk-eaip-${{ env.TARGET_ENV }}-uks
+          package: functions
+          scm-do-build-during-deployment: false
+
+  # --------------------------------------------------------------------------
+  # Stage 7: Deploy Frontend (Static Web Apps)
+  # --------------------------------------------------------------------------
+  deploy-frontend:
+    name: "7. Deploy Frontend"
+    needs: deploy-infrastructure
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.environment || 'dev' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "20", cache: "npm", cache-dependency-path: frontend/package-lock.json }
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+        env:
+          NEXT_PUBLIC_AZURE_AD_TENANT_ID: ${{ secrets.AZURE_AD_TENANT_ID }}
+          NEXT_PUBLIC_AZURE_AD_CLIENT_ID: ${{ secrets.FRONTEND_CLIENT_ID }}
+          NEXT_PUBLIC_API_AUDIENCE_CLIENT_ID: ${{ secrets.API_AUDIENCE_CLIENT_ID }}
+          NEXT_PUBLIC_API_BASE_URL: ${{ secrets.API_BASE_URL }}
+      - name: Deploy to Azure Static Web Apps
+        uses: Azure/static-web-apps-deploy@v1
+        with:
+          azure_static_web_apps_api_token: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          action: upload
+          app_location: "frontend"
+          output_location: ".next"
+
+  # --------------------------------------------------------------------------
+  # Stage 8: Smoke Tests
+  # --------------------------------------------------------------------------
+  smoke-tests:
+    name: "8. Smoke Tests"
+    needs: [deploy-backend, deploy-functions, deploy-frontend]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Install smoke test deps
+        run: pip install httpx pytest
+      - name: Run smoke tests against deployed environment
+        working-directory: tests
+        run: pytest e2e/smoke_test.py -v
+        env:
+          SMOKE_TEST_API_BASE_URL: ${{ secrets.API_BASE_URL }}
+
+  # --------------------------------------------------------------------------
+  # Stage 9: AI Evaluation
+  # --------------------------------------------------------------------------
+  ai-evaluation:
+    name: "9. AI Evaluation"
+    needs: smoke-tests
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Run RAG + LLM-as-judge evaluation suite
+        working-directory: tests
+        run: |
+          pip install -e ../backend
+          python -m rag_evaluation.run_suite --suite-name rag-groundedness --write-results
+        env:
+          AZURE_OPENAI_ENDPOINT: ${{ secrets.AZURE_OPENAI_ENDPOINT }}
+          AZURE_AI_SEARCH_ENDPOINT: ${{ secrets.AZURE_AI_SEARCH_ENDPOINT }}
+      - name: Fail pipeline if pass rate regresses below threshold
+        working-directory: tests
+        run: python -m rag_evaluation.check_regression --min-pass-rate 0.85
+
+  # --------------------------------------------------------------------------
+  # Stage 10: Production Approval
+  # --------------------------------------------------------------------------
+  production-approval:
+    name: "10. Production Approval"
+    needs: ai-evaluation
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: production-approval # GitHub Environment with required reviewers configured
+    steps:
+      - name: Approved for production
+        run: echo "Production deployment approved by a required reviewer on the 'production-approval' environment."

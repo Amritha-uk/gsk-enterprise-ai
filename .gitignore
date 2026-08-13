@@ -1,0 +1,54 @@
+# Secrets / local env
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+.venv/
+venv/
+*.egg
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+next-env.d.ts
+*.tsbuildinfo
+.eslintcache
+
+# Bicep / ARM
+*.json.bak
+infrastructure/bicep/**/*.json
+!infrastructure/bicep/environments/*.json
+
+# Terraform-style state (kept out even though this platform is Bicep-only,
+# in case a future module reintroduces it)
+*.tfstate
+*.tfstate.*
+.terraform/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Test artifacts
+.pytest_cache/
+test-results/
+playwright-report/

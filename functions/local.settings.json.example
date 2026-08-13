@@ -1,0 +1,17 @@
+{
+  "IsEncrypted": false,
+  "Values": {
+    "FUNCTIONS_WORKER_RUNTIME": "python",
+    "AzureWebJobsStorage__accountName": "stgskeaipdevuks",
+    "AzureWebJobsStorage__credential": "managedidentity",
+    "AZURE_CLIENT_ID": "",
+    "AZURE_COSMOS_ENDPOINT": "https://cosmos-gsk-eaip-dev-uks.documents.azure.com:443/",
+    "AZURE_COSMOS_DATABASE": "gsk-eaip",
+    "AZURE_STORAGE_ACCOUNT_URL": "https://stgskeaipdevuks.blob.core.windows.net",
+    "AZURE_SERVICE_BUS_NAMESPACE": "sb-gsk-eaip-dev-uks.servicebus.windows.net",
+    "AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT": "https://di-gsk-eaip-dev-uks.cognitiveservices.azure.com/",
+    "GRAPH_MAILBOX_ADDRESS": "regulatory-submissions@gsk.com",
+    "GRAPH_SHAREPOINT_SITE_ID": "",
+    "GRAPH_SHAREPOINT_DRIVE_ID": ""
+  }
+}

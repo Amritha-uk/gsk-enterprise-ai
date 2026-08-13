@@ -1,0 +1,13 @@
+# Config-only — this app is not pip-installed as a package (Azure Functions'
+# Python worker runs function_app.py + these modules directly from the app
+# root; deployment is a zip/OneDeploy of this directory, not a wheel).
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

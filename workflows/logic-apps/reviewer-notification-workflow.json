@@ -1,0 +1,120 @@
+{
+  "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "reviewerNotificationsTeamsWebhookUrl": {
+      "type": "securestring",
+      "defaultValue": ""
+    },
+    "backendApiBaseUrl": {
+      "type": "string",
+      "defaultValue": "https://apim-gsk-eaip-dev-uks.azure-api.net"
+    },
+    "escalationTimeoutHours": {
+      "type": "int",
+      "defaultValue": 24,
+      "metadata": {
+        "description": "GxP timeliness SLA — if a reviewer hasn't actioned the workflow within this window, escalate to the compliance lead."
+      }
+    }
+  },
+  "triggers": {
+    "When_a_HTTP_request_is_received": {
+      "type": "Request",
+      "kind": "Http",
+      "inputs": {
+        "schema": {
+          "type": "object",
+          "properties": {
+            "workflow_id": { "type": "string" },
+            "document_id": { "type": "string" }
+          }
+        }
+      }
+    }
+  },
+  "actions": {
+    "Respond_202_immediately": {
+      "type": "Response",
+      "kind": "Http",
+      "runAfter": {},
+      "inputs": { "statusCode": 202 }
+    },
+    "Get_workflow_status": {
+      "type": "Http",
+      "runAfter": { "Respond_202_immediately": ["Succeeded"] },
+      "inputs": {
+        "method": "GET",
+        "uri": "@{parameters('backendApiBaseUrl')}/api/v1/workflows/@{triggerBody()?['workflow_id']}",
+        "authentication": {
+          "type": "ManagedServiceIdentity",
+          "audience": "api://gsk-eaip-backend"
+        }
+      }
+    },
+    "Notify_reviewers_in_Teams": {
+      "type": "Http",
+      "runAfter": { "Get_workflow_status": ["Succeeded"] },
+      "inputs": {
+        "method": "POST",
+        "uri": "@parameters('reviewerNotificationsTeamsWebhookUrl')",
+        "headers": { "Content-Type": "application/json" },
+        "body": {
+          "text": "Regulatory document requires review. Workflow @{triggerBody()?['workflow_id']}, risk level @{body('Get_workflow_status')?['risk_level']}. Open the Reviewer Portal to act."
+        }
+      }
+    },
+    "Delay_until_SLA_deadline": {
+      "type": "Wait",
+      "runAfter": { "Notify_reviewers_in_Teams": ["Succeeded"] },
+      "inputs": {
+        "interval": {
+          "count": "@parameters('escalationTimeoutHours')",
+          "unit": "Hour"
+        }
+      }
+    },
+    "Re-check_workflow_status": {
+      "type": "Http",
+      "runAfter": { "Delay_until_SLA_deadline": ["Succeeded"] },
+      "inputs": {
+        "method": "GET",
+        "uri": "@{parameters('backendApiBaseUrl')}/api/v1/workflows/@{triggerBody()?['workflow_id']}",
+        "authentication": {
+          "type": "ManagedServiceIdentity",
+          "audience": "api://gsk-eaip-backend"
+        }
+      }
+    },
+    "If_still_pending_escalate": {
+      "type": "If",
+      "runAfter": { "Re-check_workflow_status": ["Succeeded"] },
+      "expression": {
+        "and": [
+          {
+            "equals": [
+              "@body('Re-check_workflow_status')?['current_stage']",
+              "human_approval_pending"
+            ]
+          }
+        ]
+      },
+      "actions": {
+        "Escalate_to_compliance_lead": {
+          "type": "Http",
+          "inputs": {
+            "method": "POST",
+            "uri": "@parameters('reviewerNotificationsTeamsWebhookUrl')",
+            "headers": { "Content-Type": "application/json" },
+            "body": {
+              "text": "SLA BREACH: workflow @{triggerBody()?['workflow_id']} has been awaiting human approval for over @{parameters('escalationTimeoutHours')} hours. Compliance lead action required."
+            }
+          }
+        }
+      },
+      "else": {
+        "actions": {}
+      }
+    }
+  }
+}
