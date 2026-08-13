@@ -45,7 +45,7 @@ jobs:
       - name: Ruff — functions (multi-channel ingestion)
         run: ruff check functions --exclude functions/tests
       - name: Bicep lint
-        uses: azure/cli@v2
+        uses: azure/cli@v3
         with:
           azcliversion: latest
           inlineScript: |
