@@ -9,7 +9,7 @@ dependencies = [
     "langchain-core==0.3.28",
     "langchain-openai==0.2.14",
     "azure-identity==1.19.0",
-    "aiohttp==3.11.11", # required transport for azure-identity's async (.aio) credentials
+    "aiohttp==3.14.3", # required transport for azure-identity's async (.aio) credentials
     "azure-cosmos==4.9.0",
     "azure-storage-blob==12.24.0",
     "azure-search-documents==11.5.2",
